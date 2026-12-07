@@ -24,7 +24,7 @@ def renderer_source():
 
 def fixture(selected=0, count=30, unavailable=0):
     statuses = [f"S\tdevice-{index:02}\tUnreachable\n" for index in range(unavailable)]
-    rooms = [f"R\t{index + 1}\t{int(index == selected)}\t0\tmacbook\troom-{index:02} 晚上\tcodex\tneeds_input\t1\t1750000000\tWork in progress\n"
+    rooms = [f"R\t{index + 1}\t{int(index == selected)}\t0\tmacbook\troom-{index:02} 晚上\tcodex\tneeds_input\t1\t1750000000\tWork in progress\t\n"
              for index in range(count)]
     return "".join(statuses + rooms)
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
+export TZ=UTC
+unset TMUX_PANE TMUX_ROOM_REX_BIN
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRIPT="$ROOT/bin/tmux-room"
@@ -70,8 +72,8 @@ if "SEARCH:" in screen or first not in screen or second not in screen:
 
 bash -n "$SCRIPT"
 bash -n "$ROOT/install.sh"
-[[ "$($SCRIPT --version)" == "tmux-room 0.7.1" ]] || fail "version should be 0.7.1"
-help=$($SCRIPT --help)
+[[ "$("$SCRIPT" --version)" == "tmux-room 0.8.0" ]] || fail "version should be 0.8.0"
+help=$("$SCRIPT" --help)
 assert_contains "$help" "--all"
 assert_contains "$help" "--fleet"
 assert_contains "$help" "--fleet-json"
@@ -86,10 +88,13 @@ assert_contains "$help" "tmux-room/emoji"
 assert_contains "$help" "--open"
 assert_contains "$help" "--model"
 assert_contains "$help" "--list-clients"
+assert_contains "$help" "--rex <room>"
+assert_contains "$help" "--no-rex"
 
 MOCK=$(mktemp -d)
 trap '[[ -z "${REAL_TMUX_SOCKET:-}" ]] || "${REAL_TMUX_BIN:-tmux}" -L "$REAL_TMUX_SOCKET" kill-server >/dev/null 2>&1 || true; rm -rf "$MOCK"' EXIT
 export TMUX_ROOM_CONFIG_DIR="$MOCK/config"
+export TMUX_ROOM_REX=0
 mkdir -p "$TMUX_ROOM_CONFIG_DIR"
 MOCK_ID_1="\$1"
 MOCK_ID_2="\$2"
@@ -114,6 +119,10 @@ case "$1" in
     fi
     ;;
   display-message)
+    if [[ "$*" == *'#{socket_path}'* ]]; then
+      printf '%s\n' "$TMUX_MOCK_STATE_DIR/socket"
+      exit 0
+    fi
     display_name=alpha
     display_default_id='$1'
     case "$*" in *'$2:'*) display_name=beta; display_default_id='$2' ;; esac
@@ -239,6 +248,7 @@ case "$1" in
       *'@tmux_room_state') [[ -n "${TMUX_META_STATE+x}" ]] || exit 1; printf '%s\n' "$TMUX_META_STATE" ;;
       *'@tmux_room_note') [[ -n "${TMUX_META_NOTE+x}" ]] || exit 1; printf '%s\n' "$TMUX_META_NOTE" ;;
       *'@tmux_room_pinned') [[ -n "${TMUX_META_PINNED+x}" ]] || exit 1; printf '%s\n' "$TMUX_META_PINNED" ;;
+      *'@tmux_room_rex_id') cat "${TMUX_MOCK_STATE_DIR:?}/rex-id" ;;
       *'@tmux_room_protected')
         if [[ -n "${TMUX_PROTECTED_COUNTER:-}" ]]; then
           protected_count=0
@@ -283,9 +293,15 @@ case "$1" in
     done
     ;;
   rename-session)
-    printf '%s\n' "$4" > "$TMUX_MOCK_STATE_DIR/renamed"
+    case "$3" in
+      '$3') printf '%s\n' "$4" > "$TMUX_MOCK_STATE_DIR/new-room" ;;
+      *) printf '%s\n' "$4" > "$TMUX_MOCK_STATE_DIR/renamed" ;;
+    esac
     ;;
   set-option)
+    if [[ "$4" == '@tmux_room_rex_id' ]]; then
+      printf '%s\n' "$5" > "${TMUX_MOCK_STATE_DIR:?}/rex-id"
+    fi
     if [[ -n "${TMUX_SET_FAIL_ONCE_OPTION:-}" && "$*" == *"$TMUX_SET_FAIL_ONCE_OPTION"* && -n "${TMUX_SET_FAIL_COUNTER:-}" && ! -f "$TMUX_SET_FAIL_COUNTER" ]]; then
       : > "$TMUX_SET_FAIL_COUNTER"
       exit 1
@@ -487,7 +503,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'TMUX_ROOM_VERSION="broken"' '(' > "$INVALID
 cp "$SCRIPT" "$UPDATE_DIR/invalid-copy"
 invalid_update_output=$(PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$INVALID_UPDATE" "$UPDATE_DIR/invalid-copy" --update 2>&1 || true)
 assert_contains "$invalid_update_output" "syntax error"
-[[ "$("$UPDATE_DIR/invalid-copy" --version)" == "tmux-room 0.7.1" ]] || fail "invalid update replaced the installed copy"
+[[ "$("$UPDATE_DIR/invalid-copy" --version)" == "tmux-room 0.8.0" ]] || fail "invalid update replaced the installed copy"
 
 invalid_install_output=$(PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$INVALID_UPDATE" \
   TMUX_ROOM_INSTALL_DIR="$INSTALL_DIR" bash "$ROOT/install.sh" 2>&1 || true)
@@ -499,11 +515,11 @@ MISSING_VERSION="$UPDATE_DIR/missing-version"
 printf '%s\n' '#!/usr/bin/env bash' 'echo missing' > "$MISSING_VERSION"
 cp "$SCRIPT" "$UPDATE_DIR/missing-copy"
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$MISSING_VERSION" "$UPDATE_DIR/missing-copy" --update >/dev/null 2>&1 || true
-[[ "$("$UPDATE_DIR/missing-copy" --version)" == "tmux-room 0.7.1" ]] || fail "versionless update replaced the installed copy"
+[[ "$("$UPDATE_DIR/missing-copy" --version)" == "tmux-room 0.8.0" ]] || fail "versionless update replaced the installed copy"
 
 cp "$SCRIPT" "$UPDATE_DIR/download-copy"
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" CURL_UPDATE_FAIL=1 "$UPDATE_DIR/download-copy" --update >/dev/null 2>&1 || true
-[[ "$("$UPDATE_DIR/download-copy" --version)" == "tmux-room 0.7.1" ]] || fail "failed download replaced the installed copy"
+[[ "$("$UPDATE_DIR/download-copy" --version)" == "tmux-room 0.8.0" ]] || fail "failed download replaced the installed copy"
 
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" CURL_UPDATE_FAIL=1 \
   TMUX_ROOM_INSTALL_DIR="$INSTALL_DIR" bash "$ROOT/install.sh" >/dev/null 2>&1 || true
@@ -893,6 +909,87 @@ assert_contains "$(<"$TMUX_LOG")" "set-option -t $MOCK_ID_3 @tmux_room_pinned 1"
 assert_contains "$(<"$TMUX_LOG")" "set-option -t $MOCK_ID_3 @tmux_room_owner Bot One"
 assert_contains "$(<"$TMUX_LOG")" "set-option -t $MOCK_ID_3 @tmux_room_owner_id bot:one@dev"
 rm -f "$TMUX_STATE/new-room"
+
+mkdir "$MOCK/rex-bin" "$MOCK/rex-empty-home"
+cat > "$MOCK/rex-bin/rex" <<'EOF'
+#!/usr/bin/env bash
+set -eo pipefail
+[[ "$1 $2" == '--autostart=false --timeout' ]]
+shift 3
+printf 'rex %s\n' "$*" >> "$TMUX_MOCK_LOG"
+case "$1" in
+  ls)
+    [[ "${REX_MOCK_FAIL:-0}" == 0 ]] || exit 1
+    if [[ -s "$TMUX_MOCK_STATE_DIR/rex-label" ]]; then
+      read -r label < "$TMUX_MOCK_STATE_DIR/rex-label"
+      printf '{"sessions":[{"session_id":"session:other","label":"%s-other"},{"session_id":"session:mock","label":"%s"}]}\n' "$label" "$label"
+    else
+      echo '{"sessions":[{"session_id":"session:other","label":"gamma-other"}]}'
+    fi
+    ;;
+  new)
+    printf '%s\n' "$2" > "$TMUX_MOCK_STATE_DIR/rex-label"
+    echo '{"session_id":"session:mock"}'
+    ;;
+  session)
+    [[ "$2 $3" == 'rename session:mock' ]]
+    printf '%s\n' "$4" > "$TMUX_MOCK_STATE_DIR/rex-label"
+    ;;
+  kill)
+    [[ "$2" == session:mock ]]
+    : > "$TMUX_MOCK_STATE_DIR/rex-label"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$MOCK/rex-bin/rex"
+
+run_rex_test() {
+  PATH="$MOCK/rex-bin:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX="${REX_TEST_ENABLE:-1}" \
+    TMUX_MOCK_LOG="$TMUX_LOG" TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" "$@"
+}
+
+: > "$TMUX_LOG"
+run_rex_test --new gamma >/dev/null
+assert_contains "$(<"$TMUX_LOG")" "rex new gamma --json --shell=none -- $MOCK/tmux -S $TMUX_STATE/socket attach-session -t $MOCK_ID_3"
+assert_contains "$(<"$TMUX_STATE/rex-id")" session:mock
+assert_contains "$(run_rex_test --rex gamma)" 'already uses this label'
+[[ $(grep -c '^rex new ' "$TMUX_LOG") == 1 ]] || fail "backfill duplicated an existing mirror"
+run_rex_test --rename gamma delta >/dev/null
+assert_contains "$(<"$TMUX_LOG")" 'rex session rename session:mock delta'
+printf 'delta\nKILL\n' | TMUX_ATOMIC_BLOCK=1 run_rex_test --kill delta >/dev/null 2>&1 && fail "blocked tmux kill succeeded"
+assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
+printf 'delta\nKILL\n' | run_rex_test --kill delta >/dev/null
+assert_before "$(<"$TMUX_LOG")" "atomic-kill $MOCK_ID_3" 'rex kill session:mock'
+
+rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/renamed" "$TMUX_STATE/rex-id"
+: > "$TMUX_LOG"
+REX_TEST_ENABLE=0 run_rex_test --new gamma >/dev/null
+rm -f "$TMUX_STATE/new-room"
+run_rex_test --new gamma --no-rex >/dev/null
+assert_not_contains "$(<"$TMUX_LOG")" 'rex ls'
+assert_contains "$(run_rex_test --rex gamma)" 'Opened Rex mirror'
+assert_contains "$(run_rex_test --rex gamma)" 'already uses this label'
+[[ $(grep -c '^rex new ' "$TMUX_LOG") == 1 ]] || fail "backfill was not idempotent"
+
+rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-id"
+: > "$TMUX_LOG"
+run_rex_test --new gamma >/dev/null
+assert_contains "$(<"$TMUX_LOG")" 'rex ls'
+assert_not_contains "$(<"$TMUX_LOG")" 'rex new'
+printf 'gamma\nKILL\n' | run_rex_test --kill gamma >/dev/null
+assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
+
+rm -f "$TMUX_STATE/new-room"
+missing_rex=$(HOME="$MOCK/rex-empty-home" PATH="$MOCK:/usr/bin:/bin" TMUX_ROOM_REX=1 \
+  TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" --new gamma 2>&1)
+[[ "$missing_rex" == "Created room: gamma ($MOCK_ID_3)" ]] || fail "missing Rex did not stay silent"
+assert_contains "$(TMUX_ROOM_REX_BIN="$MOCK/rex-missing" run_rex_test --rex gamma)" 'Rex is unavailable'
+rm -f "$TMUX_STATE/new-room"
+rex_failure=$(REX_MOCK_FAIL=1 run_rex_test --new gamma 2>&1)
+assert_contains "$rex_failure" 'Created room: gamma'
+assert_contains "$rex_failure" 'Warning: could not open a Rex mirror'
+rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-label"
 
 for invalid_owner_args in missing invalid long empty_id; do
   : > "$TMUX_LOG"

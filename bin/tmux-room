@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-TMUX_ROOM_VERSION="0.7.1"
+TMUX_ROOM_VERSION="0.8.0"
 TMUX_ROOM_RAW_URL="${TMUX_ROOM_RAW_URL:-https://raw.githubusercontent.com/enoteware/tmux-room/main/bin/tmux-room}"
 TMUX_ROOM_CONFIG_DIR="${TMUX_ROOM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tmux-room}"
 TMUX_ROOM_HOSTS_FILE="${TMUX_ROOM_HOSTS_FILE:-$TMUX_ROOM_CONFIG_DIR/hosts}"
@@ -25,6 +25,7 @@ TMUX_ROOM_OPTION_OWNER_ID='@tmux_room_owner_id'
 TMUX_ROOM_OPTION_NOTE='@tmux_room_note'
 TMUX_ROOM_OPTION_PINNED='@tmux_room_pinned'
 TMUX_ROOM_OPTION_PROTECTED='@tmux_room_protected'
+TMUX_ROOM_OPTION_REX_ID='@tmux_room_rex_id'
 
 usage() {
   cat <<'EOF'
@@ -46,6 +47,7 @@ Usage:
   tmux-room --inspect <room>      Inspect a local room without attaching
   tmux-room --inspect device:room Inspect a remote room without attaching
   tmux-room --new <room> [opts]   Create a detached room with optional metadata
+  tmux-room --rex <room>          Open a Rex mirror for an existing local room
   tmux-room --open                Menu: client, agent, model; create and attach
   tmux-room --launch              Alias for --open
   tmux-room --rename <old> <new>  Rename a room using its immutable ID
@@ -92,6 +94,7 @@ Workspace options for --new:
                                   or hermes without accepting shell commands
   --model <id>                    Pass an allowlisted model id to --agent
   --start                         Send the hardcoded /start prompt after boot
+  --no-rex                        Skip the Rex mirror (or set TMUX_ROOM_REX=0)
 
 Open options (--open / --launch):
   --client <id|slug>              Skip the client menu (Invoi id or folder)
@@ -252,6 +255,117 @@ revalidate_session() {
   local session_id="$1" expected_name="$2" current_identity
   current_identity=$(session_identity "$session_id")
   [[ "$current_identity" == "$session_id|$expected_name" ]]
+}
+
+resolve_rex_bin() {
+  local app_rex="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+  [[ "${TMUX_ROOM_REX:-1}" != 0 ]] || return 1
+  if [[ -n "${TMUX_ROOM_REX_BIN+x}" ]]; then
+    command -v -- "$TMUX_ROOM_REX_BIN"
+  elif command -v rex; then
+    return 0
+  elif [[ -f "$app_rex" && -x "$app_rex" ]]; then
+    printf '%s\n' "$app_rex"
+  elif [[ -f "$HOME/.local/bin/rex" && -x "$HOME/.local/bin/rex" ]]; then
+    printf '%s\n' "$HOME/.local/bin/rex"
+  else
+    return 1
+  fi
+}
+
+run_rex() (
+  unset REX_SERVER REX_SESSION REX_BLOCK REX_CLIENT
+  exec "$rex_bin" --autostart=false --timeout 3s "$@" 2>/dev/null
+)
+
+rex_session_ids() {
+  run_rex ls --json | python3 -c '
+import json, re, sys
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:-]*", value)
+
+try:
+    sessions = json.load(sys.stdin)["sessions"]
+    if not isinstance(sessions, list):
+        raise ValueError("expected a session list")
+    ids = []
+    for session in sessions:
+        label, session_id = session["label"], session["session_id"]
+        if not isinstance(label, str) or not valid_id(session_id):
+            raise ValueError("invalid Rex session")
+        if label == sys.argv[1]:
+            ids.append(session_id)
+    print("\n".join(ids))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$1"
+}
+
+open_rex_mirror() {
+  local room="$1" session_id="$2" explicit="${3:-0}" rex_bin existing mirror_id tmux_bin socket_path
+  if ! rex_bin=$(resolve_rex_bin); then
+    if [[ "$explicit" == 1 ]]; then
+      echo "Rex is unavailable or disabled (TMUX_ROOM_REX=0)."
+    fi
+    return 0
+  fi
+  existing=$(rex_session_ids "$room") || return 1
+  if [[ -n "$existing" ]]; then
+    if [[ "$explicit" == 1 ]]; then
+      echo "A Rex session already uses this label: $room"
+    fi
+    return 0
+  fi
+  revalidate_session "$session_id" "$room" || return 1
+  tmux_bin=$(type -P tmux) || return 1
+  socket_path=$(tmux display-message -p -t "$session_id:" '#{socket_path}' 2>/dev/null) || return 1
+  [[ "$socket_path" == /* ]] || return 1
+  mirror_id=$(run_rex new "$room" --json --shell=none -- \
+    "$tmux_bin" -S "$socket_path" attach-session -t "$session_id" | python3 -c '
+import json, re, sys
+try:
+    value = json.load(sys.stdin)["session_id"]
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_:-]*", value):
+        raise ValueError("invalid Rex session ID")
+    print(value)
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+') || return 1
+  if ! revalidate_session "$session_id" "$room" ||
+    ! tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$mirror_id" 2>/dev/null; then
+    run_rex kill "$mirror_id" >/dev/null || true
+    return 1
+  fi
+  if [[ "$explicit" == 1 ]]; then
+    echo "Opened Rex mirror: $room"
+  fi
+}
+
+sync_rex_mirror() {
+  local room="$1" mirror_id="$2" new_name="${3:-}" rex_bin existing
+  [[ "$mirror_id" =~ ^[A-Za-z0-9][A-Za-z0-9_:-]*$ ]] || return 0
+  rex_bin=$(resolve_rex_bin) || return 0
+  existing=$(rex_session_ids "$room") || return 1
+  # Compare the full ID and exact label before changing a Rex session.
+  [[ "$existing" == "$mirror_id" ]] || return 0
+  if [[ -n "$new_name" ]]; then
+    existing=$(rex_session_ids "$new_name") || return 1
+    [[ -z "$existing" ]] || return 1
+    run_rex session rename "$mirror_id" "$new_name" >/dev/null
+  else
+    run_rex kill "$mirror_id" >/dev/null
+  fi
+}
+
+backfill_rex_mirror() {
+  local room="$1"
+  valid_local_room_name "$room" || { echo "Invalid room name." >&2; return 2; }
+  find_room_row "$room" || { echo "Room not found: $room" >&2; return 1; }
+  if ! open_rex_mirror "$room" "$found_session_id" 1; then
+    echo "Warning: could not open a Rex mirror for $room." >&2
+    return 1
+  fi
 }
 
 load_termination_snapshot() {
@@ -1840,7 +1954,7 @@ if interactive:
 
     footer = []
     if selected_row and height >= 16:
-        number, selected, pin, device, target, driver, state, windows, active, note = selected_row
+        number, selected, pin, device, target, driver, state, windows, active, note, _owner = selected_row
         footer.append("SELECTED  " + target)
         footer.append(device_name(device) + " | " + driver + " | " + state)
         footer.append("Note: " + (note or "No note") + ("  |  Active: " + active if width >= 100 else ""))
@@ -1864,7 +1978,7 @@ if interactive:
     capacity = max(1, available // row_height)
     start = (active_index // capacity) * capacity
     end = min(len(rows), start + capacity)
-    for number, selected, pin, device, target, driver, state, windows, active, note in rows[start:end]:
+    for number, selected, pin, device, target, driver, state, windows, active, note, _owner in rows[start:end]:
         prefix = "> " if selected else "  "
         name = ("* " if pin else "") + target
         if narrow:
@@ -2140,7 +2254,7 @@ PY
 
 kill_local_room() {
   local room="$1" expected_id="${2:-}" name windows attached created activity session_id confirm final found i name_seen
-  local current_identity roots pid final_resource final_memory final_processes atomic_rc
+  local current_identity roots pid final_resource final_memory final_processes atomic_rc mirror_id
   valid_local_room_name "$room" || { echo "Invalid room name." >&2; return 2; }
 
   load_rows
@@ -2228,10 +2342,15 @@ kill_local_room() {
     return 1
   fi
 
+  load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
+  mirror_id="$loaded_option_value"
   atomic_rc=0
   tmux_atomic_kill "$session_id" direct || atomic_rc=$?
   case "$atomic_rc" in
-    0) echo "Killed room: $room" ;;
+    0)
+      echo "Killed room: $room"
+      sync_rex_mirror "$room" "$mirror_id" || echo "Warning: could not close the Rex mirror for $room." >&2
+      ;;
     2) echo "Kill aborted: final tmux protection predicate blocked termination." >&2; return 1 ;;
     *) echo "Kill aborted: tmux could not evaluate the final protection predicate." >&2; return 1 ;;
   esac
@@ -3279,7 +3398,7 @@ open_launch_wizard() {
 }
 
 new_local_room() {
-  local room="$1" cwd="" agent="" model="" start=0 session_id build_rc
+  local room="$1" cwd="" agent="" model="" start=0 no_rex=0 session_id build_rc
   local -a metadata_args new_command
   shift
   valid_portable_room_name "$room" || { echo "Invalid room name." >&2; return 2; }
@@ -3311,6 +3430,10 @@ new_local_room() {
         ;;
       --start)
         start=1
+        shift
+        ;;
+      --no-rex)
+        no_rex=1
         shift
         ;;
       --driver|--state|--note|--owner|--owner-id)
@@ -3385,6 +3508,9 @@ new_local_room() {
   fi
   created_session_id="$session_id"
   echo "Created room: $room ($session_id)"
+  if ((no_rex == 0)); then
+    open_rex_mirror "$room" "$session_id" || echo "Warning: could not open a Rex mirror for $room." >&2
+  fi
 }
 
 rename_local_room() {
@@ -3413,6 +3539,9 @@ rename_local_room() {
     return 1
   fi
   echo "Renamed room: $room to $new_name ($session_id)"
+  load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
+  sync_rex_mirror "$room" "$loaded_option_value" "$new_name" ||
+    echo "Warning: could not rename the Rex mirror for $room." >&2
 }
 
 update_local_metadata() {
@@ -4599,6 +4728,11 @@ case "${1:-}" in
   --rename)
     [[ $# -eq 3 ]] || { echo "Usage: tmux-room --rename <old> <new>" >&2; exit 2; }
     rename_local_room "$2" "$3"
+    exit $?
+    ;;
+  --rex)
+    [[ $# -eq 2 ]] || { echo "Usage: tmux-room --rex <room>" >&2; exit 2; }
+    backfill_rex_mirror "$2"
     exit $?
     ;;
   --metadata)

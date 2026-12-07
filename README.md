@@ -81,6 +81,7 @@ tmux-room --inspect my-room
 tmux-room --json           # stable, machine-readable local inventory
 tmux-room --json my-room   # stable, machine-readable single-room inventory
 tmux-room --new my-room --cwd /code/project --agent codex
+tmux-room --rex my-room   # mirror an existing room in Rex
 tmux-room --rename my-room review-room
 tmux-room --metadata review-room --state needs_input --note "Review requested"
 tmux-room --cleanup-stale --days 14
@@ -346,6 +347,24 @@ tmux-room --metadata bot-review --owner "" --owner-id ""
 ```
 
 Owner names have control characters removed and surrounding whitespace trimmed, then must be at most 64 characters. Owner IDs must match `[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}`. `--owner-id` requires `--owner` in the same command. Empty values clear ownership; clearing the owner also clears its ID. Changing an existing owner without `--owner-id` clears the previous ID; setting the same owner again preserves it. Owners appear in room details, JSON metadata (`owner` and `owner_id`), and the existing note space in wide lists. Narrower lists add an owner line only for owned rooms. Wide lists also use an owner line when needed to preserve the visible note. Long owner labels are truncated with an ellipsis to fit the terminal. Unowned rooms keep their existing layout.
+
+### Rex mirrors
+
+When the local Rex CLI and server are available, `--new` and new rooms made by
+`--open` also open a same-named Rex session running `tmux attach-session`. You can
+watch the room from a Rex client connected to that host. tmux remains the source
+of truth. The mirror attaches through the room's tmux socket and immutable
+session ID. While the mirror is open, tmux counts it as an attached client.
+
+Use `--new <room> --no-rex` to skip one mirror, or set `TMUX_ROOM_REX=0` to
+disable Rex integration. `TMUX_ROOM_REX_BIN` can override the Rex executable.
+Use `tmux-room --rex <room>` to mirror an existing local room or reopen a closed
+mirror. An exact label match prevents duplicate creation.
+
+`--rename` updates a mirror managed by tmux-room when the new Rex label is free.
+`--kill` closes a managed mirror after tmux confirms the kill. Both require the
+recorded Rex session ID and the exact room label. Rex failures are reported
+separately from tmux room operations.
 
 ## Launch wizard
 
