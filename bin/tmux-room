@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-TMUX_ROOM_VERSION="0.8.0"
+TMUX_ROOM_VERSION="0.8.1"
 TMUX_ROOM_RAW_URL="${TMUX_ROOM_RAW_URL:-https://raw.githubusercontent.com/enoteware/tmux-room/main/bin/tmux-room}"
 TMUX_ROOM_CONFIG_DIR="${TMUX_ROOM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tmux-room}"
 TMUX_ROOM_HOSTS_FILE="${TMUX_ROOM_HOSTS_FILE:-$TMUX_ROOM_CONFIG_DIR/hosts}"
@@ -48,6 +48,9 @@ Usage:
   tmux-room --inspect device:room Inspect a remote room without attaching
   tmux-room --new <room> [opts]   Create a detached room with optional metadata
   tmux-room --rex <room>          Open a Rex mirror for an existing local room
+  tmux-room --rex-audit [--fix] [--json]
+                                  List local rooms with no Rex mirror; --fix
+                                  backfills them, --json prints the report
   tmux-room --open                Menu: client, agent, model; create and attach
   tmux-room --launch              Alias for --open
   tmux-room --rename <old> <new>  Rename a room using its immutable ID
@@ -402,6 +405,232 @@ backfill_rex_mirror() {
     echo "Warning: could not open a Rex mirror for $room." >&2
     return 1
   fi
+}
+
+rex_installed() {
+  # Detect an installed Rex even when TMUX_ROOM_REX=0 disables the integration.
+  TMUX_ROOM_REX=1 resolve_rex_bin >/dev/null 2>&1
+}
+
+warn_no_rex_mirror() {
+  local room="$1" reason="$2" fix_command on="" off=""
+  if [[ -t 2 && -z "${NO_COLOR+x}" && "${TERM:-}" != dumb ]]; then
+    on=$'\033[1;33m'
+    off=$'\033[0m'
+  fi
+  fix_command="tmux-room --rex $room"
+  [[ "${TMUX_ROOM_REX:-1}" != 0 ]] || fix_command="TMUX_ROOM_REX=1 $fix_command"
+  {
+    printf '%s!!! WARNING: room %s has NO Rex mirror (%s).%s\n' "$on" "$room" "$reason" "$off"
+    printf '%s!!! Every room on this host should be visible in Rex.%s\n' "$on" "$off"
+    printf '%s!!! Fix it with: %s%s\n' "$on" "$fix_command" "$off"
+  } >&2
+}
+
+rex_skip_names() {
+  local skip_file="$TMUX_ROOM_CONFIG_DIR/rex-skip" line
+  if [[ -n "${TMUX_ROOM_REX_SKIP+x}" ]]; then
+    printf '%s\n' "$TMUX_ROOM_REX_SKIP" | tr -s ', \t' '\n'
+  else
+    printf '%s\n' cpu-log mon virtual-desktop
+  fi
+  if [[ -f "$skip_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      printf '%s\n' "$line"
+    done < "$skip_file"
+  fi
+}
+
+# Print one record per room: name, tmux session ID, status, reason, Rex ID.
+# Fields are separated by US (0x1f) and records end with RS (0x1e).
+rex_audit_classify() {
+  local rex_json="$1" skip_list="$2" i record=""
+  load_rows
+  for i in "${!rows[@]}"; do
+    load_exact_tmux_option "${room_ids[i]}" "$TMUX_ROOM_OPTION_REX_ID"
+    record+="${room_names[i]}"$'\037'"${room_ids[i]}"$'\037'"$loaded_option_value"$'\036'
+  done
+  TMUX_ROOM_AUDIT_ROOMS="$record" TMUX_ROOM_AUDIT_SKIP="$skip_list" python3 -c '
+import json, os, sys
+
+try:
+    sessions = json.loads(sys.argv[1])["sessions"]
+    if not isinstance(sessions, list):
+        raise ValueError("expected a session list")
+    live = {}
+    for session in sessions:
+        label, session_id = session["label"], session["session_id"]
+        if not isinstance(label, str) or not isinstance(session_id, str):
+            raise ValueError("invalid Rex session")
+        live.setdefault(session_id, label)
+except (KeyError, TypeError, ValueError):
+    sys.exit(3)
+
+labels = {}
+for session_id, label in live.items():
+    labels.setdefault(label, session_id)
+skip = {name for name in os.environ.get("TMUX_ROOM_AUDIT_SKIP", "").split("\n") if name}
+out = []
+for record in os.environ.get("TMUX_ROOM_AUDIT_ROOMS", "").split("\x1e"):
+    if not record:
+        continue
+    name, tmux_id, option = (record.split("\x1f") + ["", ""])[:3]
+    option = option.strip()
+    mirror_id = option.split("|", 1)[0] if option else ""
+    if name in skip:
+        status, reason, rex_id = "skipped", "skip-list", ""
+    elif mirror_id and mirror_id in live:
+        status, reason, rex_id = "mirrored", "managed", mirror_id
+    elif name in labels:
+        status, reason, rex_id = "mirrored", "label-match", labels[name]
+    elif mirror_id:
+        status, reason, rex_id = "missing", "stale-mirror-id", ""
+    else:
+        status, reason, rex_id = "missing", "no-mirror", ""
+    out.append("\x1f".join([name, tmux_id, status, reason, rex_id]) + "\x1e")
+sys.stdout.write("".join(out))
+' "$rex_json"
+}
+
+rex_audit_status() {
+  local wanted="$1" record rest
+  while IFS= read -r -d $'\036' record; do
+    [[ "${record%%$'\037'*}" == "$wanted" ]] || continue
+    rest="${record#*$'\037'}"
+    rest="${rest#*$'\037'}"
+    printf '%s\n' "${rest%%$'\037'*}"
+    return 0
+  done <<<"$2"
+  return 1
+}
+
+rex_audit_report() {
+  local mode="$1" classified="$2" skip_list="$3" available="$4" fix="$5" fixed="$6" failed="$7" note="$8"
+  TMUX_ROOM_AUDIT_RESULT="$classified" TMUX_ROOM_AUDIT_SKIP="$skip_list" \
+  TMUX_ROOM_AUDIT_FIXED="$fixed" TMUX_ROOM_AUDIT_FAILED="$failed" \
+  TMUX_ROOM_AUDIT_DEVICE="$(get_device_label)" python3 -c '
+import json, os, re, sys, time
+
+mode, available, fix, note = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1", sys.argv[4]
+
+def lines(name):
+    return [item for item in os.environ.get(name, "").split("\n") if item]
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f]", "?", value)
+
+rooms = []
+for record in os.environ.get("TMUX_ROOM_AUDIT_RESULT", "").split("\x1e"):
+    if record:
+        name, tmux_id, status, reason, rex_id = record.split("\x1f")
+        rooms.append({"name": name, "session_id": tmux_id, "status": status,
+                      "reason": reason, "rex_session_id": rex_id or None})
+missing = [room["name"] for room in rooms if room["status"] == "missing"]
+skipped = [room["name"] for room in rooms if room["status"] == "skipped"]
+fixed, failed = lines("TMUX_ROOM_AUDIT_FIXED"), lines("TMUX_ROOM_AUDIT_FAILED")
+device = os.environ.get("TMUX_ROOM_AUDIT_DEVICE", "local")
+
+if mode == "json":
+    document = {
+        "schema": "tmux-room.rex-audit",
+        "schema_version": 1,
+        "generated_at": int(time.time()),
+        "device": {"name": device},
+        "rex_available": available,
+        "fix": fix,
+        "skip_list": sorted(set(lines("TMUX_ROOM_AUDIT_SKIP"))),
+        "rooms": rooms,
+        "missing": missing,
+        "fixed": fixed,
+        "failed": failed,
+        "skipped": skipped,
+    }
+    if note:
+        document["message"] = note
+    print(json.dumps(document, ensure_ascii=True, separators=(",", ":")))
+    sys.exit(0)
+
+if not available:
+    print(note)
+    sys.exit(0)
+print("Rex audit on %s: %d rooms, %d mirrored, %d missing, %d skipped" % (
+    clean(device), len(rooms), sum(room["status"] == "mirrored" for room in rooms),
+    len(missing), len(skipped)))
+if rooms:
+    width = max(4, max(len(clean(room["name"])) for room in rooms))
+    print("%-*s  %-8s  %s" % (width, "ROOM", "STATUS", "REASON"))
+    for room in rooms:
+        print("%-*s  %-8s  %s" % (width, clean(room["name"]), room["status"], room["reason"]))
+for name in fixed:
+    print("FIX ok: %s" % clean(name))
+for name in failed:
+    print("FIX failed: %s" % clean(name))
+if missing and not fix:
+    print("Fix missing mirrors with: tmux-room --rex-audit --fix")
+' "$mode" "$available" "$fix" "$note"
+}
+
+rex_audit() {
+  local fix=0 mode=text rex_bin rex_json skip_list classified="" after="" fixed="" failed="" note
+  local record name rc=0
+  local -a room_list
+  room_list=()
+  while (($# > 0)); do
+    case "$1" in
+      --fix) fix=1 ;;
+      --json) mode=json ;;
+      *) echo "Usage: tmux-room --rex-audit [--fix] [--json]" >&2; return 2 ;;
+    esac
+    shift
+  done
+  skip_list=$(rex_skip_names | sed '/^$/d')
+  if ! rex_bin=$(resolve_rex_bin); then
+    if rex_installed; then
+      note="Rex is disabled on this host (TMUX_ROOM_REX=0). Nothing to audit."
+    else
+      note="Rex is not installed on this host. Nothing to audit."
+    fi
+    rex_audit_report "$mode" "" "$skip_list" 0 "$fix" "" "" "$note"
+    return 0
+  fi
+  if ! rex_json=$(run_rex ls --json); then
+    echo "Could not list Rex sessions. Is the Rex server running?" >&2
+    return 2
+  fi
+  classified=$(rex_audit_classify "$rex_json" "$skip_list") || {
+    echo "Could not read the Rex session list." >&2
+    return 2
+  }
+  while IFS= read -r -d $'\036' record; do
+    name="${record%%$'\037'*}"
+    [[ "$(rex_audit_status "$name" "$classified")" == missing ]] && room_list+=("$name")
+  done <<<"$classified"
+  if ((fix == 1 && ${#room_list[@]} > 0)); then
+    for name in "${room_list[@]}"; do
+      backfill_rex_mirror "$name" >/dev/null 2>&1 || true
+    done
+    # Trust only a fresh Rex listing, never the backfill exit status alone.
+    if ! rex_json=$(run_rex ls --json) ||
+      ! after=$(rex_audit_classify "$rex_json" "$skip_list"); then
+      echo "Could not read the Rex session list after the fix." >&2
+      return 2
+    fi
+    for name in "${room_list[@]}"; do
+      if [[ "$(rex_audit_status "$name" "$after")" == mirrored ]]; then
+        fixed+="$name"$'\n'
+      else
+        failed+="$name"$'\n'
+        rc=1
+      fi
+    done
+  elif ((${#room_list[@]} > 0)); then
+    rc=1
+  fi
+  rex_audit_report "$mode" "$classified" "$skip_list" 1 "$fix" "$fixed" "$failed" "" || return 2
+  return "$rc"
 }
 
 load_termination_snapshot() {
@@ -3544,8 +3773,13 @@ new_local_room() {
   fi
   created_session_id="$session_id"
   echo "Created room: $room ($session_id)"
-  if ((no_rex == 0)); then
-    open_rex_mirror "$room" "$session_id" || echo "Warning: could not open a Rex mirror for $room." >&2
+  if ((no_rex == 1)) || [[ "${TMUX_ROOM_REX:-1}" == 0 ]]; then
+    if rex_installed; then
+      warn_no_rex_mirror "$room" "skipped by --no-rex or TMUX_ROOM_REX=0"
+    fi
+  elif ! open_rex_mirror "$room" "$session_id"; then
+    echo "Warning: could not open a Rex mirror for $room." >&2
+    warn_no_rex_mirror "$room" "the mirror failed to open"
   fi
 }
 
@@ -4764,6 +4998,11 @@ case "${1:-}" in
   --rename)
     [[ $# -eq 3 ]] || { echo "Usage: tmux-room --rename <old> <new>" >&2; exit 2; }
     rename_local_room "$2" "$3"
+    exit $?
+    ;;
+  --rex-audit)
+    shift
+    rex_audit "$@"
     exit $?
     ;;
   --rex)

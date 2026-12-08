@@ -82,6 +82,7 @@ tmux-room --json           # stable, machine-readable local inventory
 tmux-room --json my-room   # stable, machine-readable single-room inventory
 tmux-room --new my-room --cwd /code/project --agent codex
 tmux-room --rex my-room   # mirror an existing room in Rex
+tmux-room --rex-audit     # list rooms with no Rex mirror (--fix, --json)
 tmux-room --rename my-room review-room
 tmux-room --metadata review-room --state needs_input --note "Review requested"
 tmux-room --cleanup-stale --days 14
@@ -366,6 +367,56 @@ mirror. An exact label match prevents duplicate creation.
 recorded Rex session ID and the exact room label. Rex failures are reported
 separately from tmux room operations. If a Rex rename fails, run
 `tmux-room --rex <new-room-name>` to retry it.
+
+#### Missing-mirror warning
+
+On a host where Rex is installed, `--new` prints a clearly marked warning to
+stderr when the room ends up without a mirror. That happens when the mirror
+fails to open, or when `--no-rex` or `TMUX_ROOM_REX=0` skipped it. The warning
+names the room and the exact fix command, for example
+`tmux-room --rex my-room`. The room is still created. Hosts without Rex stay
+silent. The warning uses color only on a terminal and never when `NO_COLOR` is
+set.
+
+#### Audit: `--rex-audit`
+
+```bash
+tmux-room --rex-audit              # read-only table: room, status, reason
+tmux-room --rex-audit --fix        # backfill every missing mirror
+tmux-room --rex-audit --json       # versioned JSON report
+```
+
+The audit lists every local tmux room and checks it against `rex ls --json`.
+A room counts as mirrored when its `@tmux_room_rex_id` option points at a live
+Rex session (reason `managed`) or when a Rex session has the same label as the
+room (reason `label-match`). A room with neither is `missing` (reason
+`no-mirror`, or `stale-mirror-id` when the recorded Rex session is gone). Native
+Rex sessions that are not tmux rooms are never listed or changed.
+
+Exit codes: `0` when every room is mirrored or skipped, `1` when a room is
+missing (or, with `--fix`, when a backfill failed), `2` when the Rex session
+list cannot be read. If Rex is not installed or is disabled with
+`TMUX_ROOM_REX=0`, the audit says so and exits `0`.
+
+`--fix` runs the same backfill as `tmux-room --rex <room>` for each missing
+room, then reads a fresh Rex list and reports `FIX ok` or `FIX failed` per room.
+It never types into, restarts, or kills a room.
+
+`--json` prints a `tmux-room.rex-audit` document with `schema_version`,
+`generated_at`, `device`, `rex_available`, `fix`, `skip_list`, `rooms[]` (name,
+tmux session ID, status, reason, Rex session ID), and the name lists
+`missing[]`, `fixed[]`, `failed[]` and `skipped[]`.
+
+Skip list: `cpu-log`, `mon` and `virtual-desktop` are skipped by default. Set
+`TMUX_ROOM_REX_SKIP` (space or comma separated) to replace the default list.
+Names in `~/.config/tmux-room/rex-skip` (one per line, `#` starts a comment) are
+always added.
+
+To catch drift, run the fix from cron or a Ship Watch job:
+
+```cron
+*/30 * * * * PATH=$HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin tmux-room --rex-audit --fix
+```
 
 ## Launch wizard
 
