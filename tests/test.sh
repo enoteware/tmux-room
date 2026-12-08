@@ -933,6 +933,7 @@ case "$1" in
     ;;
   session)
     [[ "$2 $3" == 'rename session:mock' ]]
+    [[ "${REX_MOCK_RENAME_FAIL:-0}" == 0 ]] || exit 1
     printf '%s\n' "$4" > "$TMUX_MOCK_STATE_DIR/rex-label"
     ;;
   kill)
@@ -955,7 +956,12 @@ assert_contains "$(<"$TMUX_LOG")" "rex new gamma --json --shell=none -- $MOCK/tm
 assert_contains "$(<"$TMUX_STATE/rex-id")" session:mock
 assert_contains "$(run_rex_test --rex gamma)" 'already uses this label'
 [[ $(grep -c '^rex new ' "$TMUX_LOG") == 1 ]] || fail "backfill duplicated an existing mirror"
-run_rex_test --rename gamma delta >/dev/null
+rename_failure=$(REX_MOCK_RENAME_FAIL=1 run_rex_test --rename gamma delta 2>&1)
+assert_contains "$rename_failure" 'Warning: could not rename the Rex mirror'
+assert_contains "$(<"$TMUX_STATE/rex-id")" 'session:mock|gamma'
+assert_contains "$(run_rex_test --rex delta)" 'Renamed Rex mirror to: delta'
+assert_contains "$(<"$TMUX_STATE/rex-id")" 'session:mock|delta'
+[[ $(grep -c '^rex new ' "$TMUX_LOG") == 1 ]] || fail "retry duplicated a mirror after a failed rename"
 assert_contains "$(<"$TMUX_LOG")" 'rex session rename session:mock delta'
 printf 'delta\nKILL\n' | TMUX_ATOMIC_BLOCK=1 run_rex_test --kill delta >/dev/null 2>&1 && fail "blocked tmux kill succeeded"
 assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'

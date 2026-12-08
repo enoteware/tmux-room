@@ -364,7 +364,8 @@ mirror. An exact label match prevents duplicate creation.
 `--rename` updates a mirror managed by tmux-room when the new Rex label is free.
 `--kill` closes a managed mirror after tmux confirms the kill. Both require the
 recorded Rex session ID and the exact room label. Rex failures are reported
-separately from tmux room operations.
+separately from tmux room operations. If a Rex rename fails, run
+`tmux-room --rex <new-room-name>` to retry it.
 
 ## Launch wizard
 

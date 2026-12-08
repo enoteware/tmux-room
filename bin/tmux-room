@@ -302,6 +302,24 @@ except (KeyError, TypeError, ValueError):
 ' "$1"
 }
 
+managed_rex_id() {
+  local record="$2" mirror_id="${2%%|*}" label="$1" existing
+  [[ "$mirror_id" =~ ^[A-Za-z0-9][A-Za-z0-9_:-]*$ ]] || return 0
+  [[ "$record" != *'|'* ]] || label="${record#*|}"
+  existing=$(rex_session_ids "$label") || return 1
+  # Require the stored ID and exact label before touching the session.
+  if [[ "$existing" == "$mirror_id" ]]; then
+    printf '%s\n' "$mirror_id"
+  fi
+}
+
+rename_rex_mirror() {
+  local mirror_id="$1" new_name="$2" session_id="$3"
+  revalidate_session "$session_id" "$new_name" || return 1
+  run_rex session rename "$mirror_id" "$new_name" >/dev/null || return 1
+  tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$mirror_id|$new_name" 2>/dev/null
+}
+
 open_rex_mirror() {
   local room="$1" session_id="$2" explicit="${3:-0}" rex_bin existing mirror_id tmux_bin socket_path
   if ! rex_bin=$(resolve_rex_bin); then
@@ -315,6 +333,13 @@ open_rex_mirror() {
     if [[ "$explicit" == 1 ]]; then
       echo "A Rex session already uses this label: $room"
     fi
+    return 0
+  fi
+  load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
+  mirror_id=$(managed_rex_id "$room" "$loaded_option_value") || return 1
+  if [[ -n "$mirror_id" ]]; then
+    rename_rex_mirror "$mirror_id" "$room" "$session_id" || return 1
+    echo "Renamed Rex mirror to: $room"
     return 0
   fi
   revalidate_session "$session_id" "$room" || return 1
@@ -333,7 +358,7 @@ except (KeyError, TypeError, ValueError):
     sys.exit(1)
 ') || return 1
   if ! revalidate_session "$session_id" "$room" ||
-    ! tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$mirror_id" 2>/dev/null; then
+    ! tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$mirror_id|$room" 2>/dev/null; then
     run_rex kill "$mirror_id" >/dev/null || true
     return 1
   fi
@@ -343,16 +368,17 @@ except (KeyError, TypeError, ValueError):
 }
 
 sync_rex_mirror() {
-  local room="$1" mirror_id="$2" new_name="${3:-}" rex_bin existing
-  [[ "$mirror_id" =~ ^[A-Za-z0-9][A-Za-z0-9_:-]*$ ]] || return 0
+  local room="$1" record="$2" new_name="${3:-}" session_id="${4:-}" rex_bin existing mirror_id
+  [[ -n "$record" ]] || return 0
   rex_bin=$(resolve_rex_bin) || return 0
-  existing=$(rex_session_ids "$room") || return 1
-  # Compare the full ID and exact label before changing a Rex session.
-  [[ "$existing" == "$mirror_id" ]] || return 0
+  # Termination requires the current room label, even after a failed rename.
+  [[ -n "$new_name" ]] || record="${record%%|*}"
+  mirror_id=$(managed_rex_id "$room" "$record") || return 1
+  [[ -n "$mirror_id" ]] || return 0
   if [[ -n "$new_name" ]]; then
     existing=$(rex_session_ids "$new_name") || return 1
     [[ -z "$existing" ]] || return 1
-    run_rex session rename "$mirror_id" "$new_name" >/dev/null
+    rename_rex_mirror "$mirror_id" "$new_name" "$session_id"
   else
     run_rex kill "$mirror_id" >/dev/null
   fi
@@ -2254,7 +2280,7 @@ PY
 
 kill_local_room() {
   local room="$1" expected_id="${2:-}" name windows attached created activity session_id confirm final found i name_seen
-  local current_identity roots pid final_resource final_memory final_processes atomic_rc mirror_id
+  local current_identity roots pid final_resource final_memory final_processes atomic_rc mirror_record
   valid_local_room_name "$room" || { echo "Invalid room name." >&2; return 2; }
 
   load_rows
@@ -2343,13 +2369,13 @@ kill_local_room() {
   fi
 
   load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
-  mirror_id="$loaded_option_value"
+  mirror_record="$loaded_option_value"
   atomic_rc=0
   tmux_atomic_kill "$session_id" direct || atomic_rc=$?
   case "$atomic_rc" in
     0)
       echo "Killed room: $room"
-      sync_rex_mirror "$room" "$mirror_id" || echo "Warning: could not close the Rex mirror for $room." >&2
+      sync_rex_mirror "$room" "$mirror_record" || echo "Warning: could not close the Rex mirror for $room." >&2
       ;;
     2) echo "Kill aborted: final tmux protection predicate blocked termination." >&2; return 1 ;;
     *) echo "Kill aborted: tmux could not evaluate the final protection predicate." >&2; return 1 ;;
@@ -3540,7 +3566,7 @@ rename_local_room() {
   fi
   echo "Renamed room: $room to $new_name ($session_id)"
   load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
-  sync_rex_mirror "$room" "$loaded_option_value" "$new_name" ||
+  sync_rex_mirror "$room" "$loaded_option_value" "$new_name" "$session_id" ||
     echo "Warning: could not rename the Rex mirror for $room." >&2
 }
 
