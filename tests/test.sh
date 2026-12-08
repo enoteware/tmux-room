@@ -968,7 +968,18 @@ assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
 printf 'delta\nKILL\n' | run_rex_test --kill delta >/dev/null
 assert_before "$(<"$TMUX_LOG")" "atomic-kill $MOCK_ID_3" 'rex kill session:mock'
 
+rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-id"
+run_rex_test --new gamma >/dev/null
+REX_MOCK_RENAME_FAIL=1 run_rex_test --rename gamma delta >/dev/null 2>&1
+: > "$TMUX_LOG"
+kill_after_failed_rename=$(printf 'delta\nKILL\n' | run_rex_test --kill delta 2>&1)
+assert_contains "$kill_after_failed_rename" 'Killed room: delta'
+assert_contains "$kill_after_failed_rename" "Rex mirror 'gamma' remains open under its previous label"
+assert_contains "$(<"$TMUX_LOG")" "atomic-kill $MOCK_ID_3"
+assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
+
 rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/renamed" "$TMUX_STATE/rex-id"
+: > "$TMUX_STATE/rex-label"
 : > "$TMUX_LOG"
 REX_TEST_ENABLE=0 run_rex_test --new gamma >/dev/null
 rm -f "$TMUX_STATE/new-room"

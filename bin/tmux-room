@@ -368,20 +368,30 @@ except (KeyError, TypeError, ValueError):
 }
 
 sync_rex_mirror() {
-  local room="$1" record="$2" new_name="${3:-}" session_id="${4:-}" rex_bin existing mirror_id
+  local room="$1" record="$2" new_name="${3:-}" session_id="${4:-}" rex_bin existing mirror_id previous_label
   [[ -n "$record" ]] || return 0
   rex_bin=$(resolve_rex_bin) || return 0
-  # Termination requires the current room label, even after a failed rename.
-  [[ -n "$new_name" ]] || record="${record%%|*}"
+  if [[ -z "$new_name" ]]; then
+    # Termination requires the current room label, even after a failed rename.
+    mirror_id=$(managed_rex_id "$room" "${record%%|*}") || return 1
+    if [[ -n "$mirror_id" ]]; then
+      run_rex kill "$mirror_id" >/dev/null
+      return $?
+    fi
+    if [[ "$record" == *'|'* && "${record#*|}" != "$room" ]]; then
+      previous_label="${record#*|}"
+      mirror_id=$(managed_rex_id "$room" "$record") || return 1
+      if [[ -n "$mirror_id" ]]; then
+        echo "Warning: Rex mirror '$previous_label' remains open under its previous label." >&2
+      fi
+    fi
+    return 0
+  fi
   mirror_id=$(managed_rex_id "$room" "$record") || return 1
   [[ -n "$mirror_id" ]] || return 0
-  if [[ -n "$new_name" ]]; then
-    existing=$(rex_session_ids "$new_name") || return 1
-    [[ -z "$existing" ]] || return 1
-    rename_rex_mirror "$mirror_id" "$new_name" "$session_id"
-  else
-    run_rex kill "$mirror_id" >/dev/null
-  fi
+  existing=$(rex_session_ids "$new_name") || return 1
+  [[ -z "$existing" ]] || return 1
+  rename_rex_mirror "$mirror_id" "$new_name" "$session_id"
 }
 
 backfill_rex_mirror() {
