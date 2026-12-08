@@ -437,7 +437,9 @@ rex_skip_names() {
   if [[ -f "$skip_file" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       line="${line%%#*}"
-      printf '%s\n' "$line" | tr -s ', \t' '\n'
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      printf '%s\n' "$line"
     done < "$skip_file"
   fi
 }
@@ -611,8 +613,10 @@ rex_audit() {
       backfill_rex_mirror "$name" >/dev/null 2>&1 || true
     done
     # Trust only a fresh Rex listing, never the backfill exit status alone.
-    if rex_json=$(run_rex ls --json); then
-      after=$(rex_audit_classify "$rex_json" "$skip_list") || after=""
+    if ! rex_json=$(run_rex ls --json) ||
+      ! after=$(rex_audit_classify "$rex_json" "$skip_list"); then
+      echo "Could not read the Rex session list after the fix." >&2
+      return 2
     fi
     for name in "${room_list[@]}"; do
       if [[ "$(rex_audit_status "$name" "$after")" == mirrored ]]; then

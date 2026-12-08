@@ -415,7 +415,7 @@ always added.
 To catch drift, run the fix from cron or a Ship Watch job:
 
 ```cron
-*/30 * * * * PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin tmux-room --rex-audit --fix
+*/30 * * * * PATH=$HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin tmux-room --rex-audit --fix
 ```
 
 ## Launch wizard

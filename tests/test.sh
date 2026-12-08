@@ -1073,6 +1073,7 @@ shift 3
 printf 'rex %s\n' "$*" >> "$AUDIT_STATE/log"
 case "$1" in
   ls)
+    [[ -z "${REX_AUDIT_LS_FAIL_AFTER_NEW:-}" || ! -f "$AUDIT_STATE/new-done" ]] || exit 1
     printf '{"sessions":['
     sep=""
     while read -r sid label; do
@@ -1084,6 +1085,7 @@ case "$1" in
   new)
     [[ "$2" != "${REX_AUDIT_FAIL_ROOM:-}" ]] || exit 1
     printf 'session:new-%s %s\n' "$2" "$2" >> "$AUDIT_STATE/rex"
+    : > "$AUDIT_STATE/new-done"
     printf '{"session_id":"session:new-%s"}\n' "$2"
     ;;
   kill) echo "forbidden rex kill" >> "$AUDIT_STATE/log"; exit 1 ;;
@@ -1093,7 +1095,7 @@ EOF
 chmod +x "$AUDIT_BIN/tmux" "$AUDIT_BIN/rex"
 
 audit_reset() {
-  rm -f "$AUDIT_STATE"/opt-* "$AUDIT_STATE/log"
+  rm -f "$AUDIT_STATE"/opt-* "$AUDIT_STATE/log" "$AUDIT_STATE/new-done"
   # shellcheck disable=SC2016
   printf '%s\n' '$11 managed' '$12 labelled' '$13 lost' '$14 stale' '$15 cpu-log' '$16 mon' '$17 virtual-desktop' > "$AUDIT_STATE/rooms"
   printf '%s\n' 'session:m1 managed' 'session:l1 labelled' 'session:native native-only' > "$AUDIT_STATE/rex"
@@ -1124,7 +1126,7 @@ audit_out=$(TMUX_ROOM_REX_SKIP='lost, stale' run_audit) || audit_rc=$?
 [[ "$audit_rc" == 1 ]] || fail "env skip list should leave the default rooms missing"
 printf '%s\n' "$audit_out" | grep -Eq '^cpu-log +missing +no-mirror$' || fail "env skip list did not replace the default"
 audit_rc=0
-printf '%s\n' '# rooms Rex should ignore' 'cpu-log' 'mon,virtual-desktop' > "$TMUX_ROOM_CONFIG_DIR/rex-skip"
+printf '%s\n' '# rooms Rex should ignore' '  cpu-log  ' 'mon # monitor' 'virtual-desktop' > "$TMUX_ROOM_CONFIG_DIR/rex-skip"
 audit_out=$(TMUX_ROOM_REX_SKIP='lost stale' run_audit) || audit_rc=$?
 [[ "$audit_rc" == 0 ]] || fail "skip file was not merged with the env skip list"
 rm -f "$TMUX_ROOM_CONFIG_DIR/rex-skip"
@@ -1175,6 +1177,11 @@ doc = json.load(sys.stdin)
 assert doc["rex_available"] is False and doc["rooms"] == [] and "not installed" in doc["message"], doc
 ' || fail "audit JSON without Rex has the wrong shape"
 run_audit --bogus >/dev/null 2>&1 && fail "unknown audit option was accepted"
+audit_reset
+audit_rc=0
+refresh_err=$(REX_AUDIT_LS_FAIL_AFTER_NEW=1 run_audit --fix 2>&1 >/dev/null) || audit_rc=$?
+[[ "$audit_rc" == 2 ]] || fail "audit --fix should exit 2 when the fresh Rex list fails, got $audit_rc"
+assert_contains "$refresh_err" 'Could not read the Rex session list after the fix.'
 
 for invalid_owner_args in missing invalid long empty_id; do
   : > "$TMUX_LOG"
