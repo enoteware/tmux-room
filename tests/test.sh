@@ -72,7 +72,7 @@ if "SEARCH:" in screen or first not in screen or second not in screen:
 
 bash -n "$SCRIPT"
 bash -n "$ROOT/install.sh"
-[[ "$("$SCRIPT" --version)" == "tmux-room 0.8.0" ]] || fail "version should be 0.8.0"
+[[ "$("$SCRIPT" --version)" == "tmux-room 0.8.1" ]] || fail "version should be 0.8.1"
 help=$("$SCRIPT" --help)
 assert_contains "$help" "--all"
 assert_contains "$help" "--fleet"
@@ -90,11 +90,14 @@ assert_contains "$help" "--model"
 assert_contains "$help" "--list-clients"
 assert_contains "$help" "--rex <room>"
 assert_contains "$help" "--no-rex"
+assert_contains "$help" "--rex-audit [--fix] [--json]"
 
 MOCK=$(mktemp -d)
 trap '[[ -z "${REAL_TMUX_SOCKET:-}" ]] || "${REAL_TMUX_BIN:-tmux}" -L "$REAL_TMUX_SOCKET" kill-server >/dev/null 2>&1 || true; rm -rf "$MOCK"' EXIT
 export TMUX_ROOM_CONFIG_DIR="$MOCK/config"
 export TMUX_ROOM_REX=0
+# Keep a Rex install on the test host out of every test that does not opt in.
+export TMUX_ROOM_REX_BIN="$MOCK/rex-missing"
 mkdir -p "$TMUX_ROOM_CONFIG_DIR"
 MOCK_ID_1="\$1"
 MOCK_ID_2="\$2"
@@ -503,7 +506,7 @@ printf '%s\n' '#!/usr/bin/env bash' 'TMUX_ROOM_VERSION="broken"' '(' > "$INVALID
 cp "$SCRIPT" "$UPDATE_DIR/invalid-copy"
 invalid_update_output=$(PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$INVALID_UPDATE" "$UPDATE_DIR/invalid-copy" --update 2>&1 || true)
 assert_contains "$invalid_update_output" "syntax error"
-[[ "$("$UPDATE_DIR/invalid-copy" --version)" == "tmux-room 0.8.0" ]] || fail "invalid update replaced the installed copy"
+[[ "$("$UPDATE_DIR/invalid-copy" --version)" == "tmux-room 0.8.1" ]] || fail "invalid update replaced the installed copy"
 
 invalid_install_output=$(PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$INVALID_UPDATE" \
   TMUX_ROOM_INSTALL_DIR="$INSTALL_DIR" bash "$ROOT/install.sh" 2>&1 || true)
@@ -515,11 +518,11 @@ MISSING_VERSION="$UPDATE_DIR/missing-version"
 printf '%s\n' '#!/usr/bin/env bash' 'echo missing' > "$MISSING_VERSION"
 cp "$SCRIPT" "$UPDATE_DIR/missing-copy"
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$MISSING_VERSION" "$UPDATE_DIR/missing-copy" --update >/dev/null 2>&1 || true
-[[ "$("$UPDATE_DIR/missing-copy" --version)" == "tmux-room 0.8.0" ]] || fail "versionless update replaced the installed copy"
+[[ "$("$UPDATE_DIR/missing-copy" --version)" == "tmux-room 0.8.1" ]] || fail "versionless update replaced the installed copy"
 
 cp "$SCRIPT" "$UPDATE_DIR/download-copy"
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" CURL_UPDATE_FAIL=1 "$UPDATE_DIR/download-copy" --update >/dev/null 2>&1 || true
-[[ "$("$UPDATE_DIR/download-copy" --version)" == "tmux-room 0.8.0" ]] || fail "failed download replaced the installed copy"
+[[ "$("$UPDATE_DIR/download-copy" --version)" == "tmux-room 0.8.1" ]] || fail "failed download replaced the installed copy"
 
 PATH="$MOCK:/usr/bin:/bin" CURL_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" CURL_UPDATE_FAIL=1 \
   TMUX_ROOM_INSTALL_DIR="$INSTALL_DIR" bash "$ROOT/install.sh" >/dev/null 2>&1 || true
@@ -946,7 +949,7 @@ EOF
 chmod +x "$MOCK/rex-bin/rex"
 
 run_rex_test() {
-  PATH="$MOCK/rex-bin:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX="${REX_TEST_ENABLE:-1}" \
+  PATH="$MOCK/rex-bin:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX="${REX_TEST_ENABLE:-1}" TMUX_ROOM_REX_BIN="${REX_TEST_BIN:-rex}" \
     TMUX_MOCK_LOG="$TMUX_LOG" TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" "$@"
 }
 
@@ -981,9 +984,15 @@ assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
 rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/renamed" "$TMUX_STATE/rex-id"
 : > "$TMUX_STATE/rex-label"
 : > "$TMUX_LOG"
-REX_TEST_ENABLE=0 run_rex_test --new gamma >/dev/null
+disabled_warning=$(REX_TEST_ENABLE=0 run_rex_test --new gamma 2>&1)
+assert_contains "$disabled_warning" 'Created room: gamma'
+assert_contains "$disabled_warning" 'WARNING: room gamma has NO Rex mirror'
+assert_contains "$disabled_warning" 'Fix it with: TMUX_ROOM_REX=1 tmux-room --rex gamma'
 rm -f "$TMUX_STATE/new-room"
-run_rex_test --new gamma --no-rex >/dev/null
+no_rex_warning=$(run_rex_test --new gamma --no-rex 2>&1 >/dev/null)
+assert_contains "$no_rex_warning" 'WARNING: room gamma has NO Rex mirror (skipped by --no-rex or TMUX_ROOM_REX=0).'
+assert_contains "$no_rex_warning" 'Fix it with: tmux-room --rex gamma'
+assert_not_contains "$no_rex_warning" $'\033'
 assert_not_contains "$(<"$TMUX_LOG")" 'rex ls'
 assert_contains "$(run_rex_test --rex gamma)" 'Opened Rex mirror'
 assert_contains "$(run_rex_test --rex gamma)" 'already uses this label'
@@ -1001,12 +1010,171 @@ rm -f "$TMUX_STATE/new-room"
 missing_rex=$(HOME="$MOCK/rex-empty-home" PATH="$MOCK:/usr/bin:/bin" TMUX_ROOM_REX=1 \
   TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" --new gamma 2>&1)
 [[ "$missing_rex" == "Created room: gamma ($MOCK_ID_3)" ]] || fail "missing Rex did not stay silent"
-assert_contains "$(TMUX_ROOM_REX_BIN="$MOCK/rex-missing" run_rex_test --rex gamma)" 'Rex is unavailable'
+assert_contains "$(REX_TEST_BIN="$MOCK/rex-missing" run_rex_test --rex gamma)" 'Rex is unavailable'
 rm -f "$TMUX_STATE/new-room"
 rex_failure=$(REX_MOCK_FAIL=1 run_rex_test --new gamma 2>&1)
 assert_contains "$rex_failure" 'Created room: gamma'
 assert_contains "$rex_failure" 'Warning: could not open a Rex mirror'
+assert_contains "$rex_failure" 'WARNING: room gamma has NO Rex mirror (the mirror failed to open).'
+rm -f "$TMUX_STATE/new-room"
+silent_no_rex=$(HOME="$MOCK/rex-empty-home" PATH="$MOCK:/usr/bin:/bin" TMUX_ROOM_REX=1 \
+  TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" --new gamma --no-rex 2>&1)
+[[ "$silent_no_rex" == "Created room: gamma ($MOCK_ID_3)" ]] || fail "--no-rex warned on a host without Rex"
+rm -f "$TMUX_STATE/new-room"
+silent_disabled=$(HOME="$MOCK/rex-empty-home" PATH="$MOCK:/usr/bin:/bin" TMUX_ROOM_REX=0 \
+  TMUX_MOCK_STATE_DIR="$TMUX_STATE" "$SCRIPT" --new gamma 2>&1)
+[[ "$silent_disabled" == "Created room: gamma ($MOCK_ID_3)" ]] || fail "TMUX_ROOM_REX=0 warned on a host without Rex"
 rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-label"
+
+# --rex-audit uses its own shims so each room has its own Rex option.
+AUDIT_BIN="$MOCK/audit-bin"
+AUDIT_STATE="$MOCK/audit-state"
+mkdir "$AUDIT_BIN" "$AUDIT_STATE"
+cat > "$AUDIT_BIN/tmux" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$AUDIT_STATE/log"
+room_name() {
+  local id name
+  while read -r id name; do
+    [[ "$id" == "$1" ]] && { printf '%s\n' "$name"; return 0; }
+  done < "$AUDIT_STATE/rooms"
+  return 1
+}
+case "$1" in
+  has-session) exit 0 ;;
+  list-sessions) cut -d' ' -f1 "$AUDIT_STATE/rooms" ;;
+  display-message)
+    target="${4%:}"
+    name=$(room_name "$target") || exit 1
+    case "$5" in
+      '#{socket_path}') printf '%s\n' "$AUDIT_STATE/socket" ;;
+      '#{session_name}') printf '%s\n' "$name" ;;
+      '#{session_id}|#{session_name}') printf '%s|%s\n' "$target" "$name" ;;
+      '#{session_id}|#{session_windows}|#{session_attached}|#{session_created}|#{session_activity}')
+        printf '%s|1|0|1700000000|1700003600\n' "$target" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  show-options)
+    [[ "$5" == '@tmux_room_rex_id' && -f "$AUDIT_STATE/opt-${4#\$}" ]] || exit 1
+    cat "$AUDIT_STATE/opt-${4#\$}"
+    ;;
+  set-option)
+    [[ "$4" == '@tmux_room_rex_id' ]] && printf '%s\n' "$5" > "$AUDIT_STATE/opt-${3#\$}"
+    exit 0
+    ;;
+  send-keys|kill-session|kill-server|respawn-pane|respawn-window) echo "forbidden $1" >> "$AUDIT_STATE/log"; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+cat > "$AUDIT_BIN/rex" <<'EOF'
+#!/usr/bin/env bash
+shift 3
+printf 'rex %s\n' "$*" >> "$AUDIT_STATE/log"
+case "$1" in
+  ls)
+    printf '{"sessions":['
+    sep=""
+    while read -r sid label; do
+      printf '%s{"session_id":"%s","label":"%s"}' "$sep" "$sid" "$label"
+      sep=","
+    done < "$AUDIT_STATE/rex"
+    printf ']}\n'
+    ;;
+  new)
+    [[ "$2" != "${REX_AUDIT_FAIL_ROOM:-}" ]] || exit 1
+    printf 'session:new-%s %s\n' "$2" "$2" >> "$AUDIT_STATE/rex"
+    printf '{"session_id":"session:new-%s"}\n' "$2"
+    ;;
+  kill) echo "forbidden rex kill" >> "$AUDIT_STATE/log"; exit 1 ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$AUDIT_BIN/tmux" "$AUDIT_BIN/rex"
+
+audit_reset() {
+  rm -f "$AUDIT_STATE"/opt-* "$AUDIT_STATE/log"
+  # shellcheck disable=SC2016
+  printf '%s\n' '$11 managed' '$12 labelled' '$13 lost' '$14 stale' '$15 cpu-log' '$16 mon' '$17 virtual-desktop' > "$AUDIT_STATE/rooms"
+  printf '%s\n' 'session:m1 managed' 'session:l1 labelled' 'session:native native-only' > "$AUDIT_STATE/rex"
+  printf '%s\n' 'session:m1|managed' > "$AUDIT_STATE/opt-11"
+  printf '%s\n' 'session:gone|stale' > "$AUDIT_STATE/opt-14"
+}
+run_audit() {
+  PATH="$AUDIT_BIN:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX=1 TMUX_ROOM_REX_BIN=rex AUDIT_STATE="$AUDIT_STATE" \
+    TMUX_ROOM_DEVICE=devbox "$SCRIPT" --rex-audit "$@"
+}
+
+audit_reset
+audit_rc=0
+audit_out=$(run_audit) || audit_rc=$?
+[[ "$audit_rc" == 1 ]] || fail "audit with missing mirrors should exit 1, got $audit_rc"
+assert_contains "$audit_out" 'Rex audit on devbox: 7 rooms, 2 mirrored, 2 missing, 3 skipped'
+printf '%s\n' "$audit_out" | grep -Eq '^managed +mirrored +managed$' || fail "managed mirror not detected"
+printf '%s\n' "$audit_out" | grep -Eq '^labelled +mirrored +label-match$' || fail "label match not detected"
+printf '%s\n' "$audit_out" | grep -Eq '^lost +missing +no-mirror$' || fail "missing room not listed"
+printf '%s\n' "$audit_out" | grep -Eq '^stale +missing +stale-mirror-id$' || fail "stale mirror not listed"
+printf '%s\n' "$audit_out" | grep -Eq '^cpu-log +skipped +skip-list$' || fail "default skip list not applied"
+assert_not_contains "$audit_out" 'native-only'
+assert_not_contains "$(<"$AUDIT_STATE/log")" 'rex new'
+assert_not_contains "$(<"$AUDIT_STATE/log")" 'set-option'
+
+audit_rc=0
+audit_out=$(TMUX_ROOM_REX_SKIP='lost, stale' run_audit) || audit_rc=$?
+[[ "$audit_rc" == 1 ]] || fail "env skip list should leave the default rooms missing"
+printf '%s\n' "$audit_out" | grep -Eq '^cpu-log +missing +no-mirror$' || fail "env skip list did not replace the default"
+audit_rc=0
+printf '%s\n' '# rooms Rex should ignore' 'cpu-log' 'mon,virtual-desktop' > "$TMUX_ROOM_CONFIG_DIR/rex-skip"
+audit_out=$(TMUX_ROOM_REX_SKIP='lost stale' run_audit) || audit_rc=$?
+[[ "$audit_rc" == 0 ]] || fail "skip file was not merged with the env skip list"
+rm -f "$TMUX_ROOM_CONFIG_DIR/rex-skip"
+
+audit_json=$(run_audit --json) && fail "json audit with missing mirrors should exit 1"
+audit_json=$(run_audit --json || true)
+# shellcheck disable=SC2016
+printf '%s' "$audit_json" | /usr/bin/python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["schema"] == "tmux-room.rex-audit" and doc["schema_version"] == 1, doc
+assert doc["device"] == {"name": "devbox"} and doc["rex_available"] is True and doc["fix"] is False
+assert doc["missing"] == ["lost", "stale"], doc["missing"]
+assert doc["skipped"] == ["cpu-log", "mon", "virtual-desktop"], doc["skipped"]
+assert doc["fixed"] == [] and doc["failed"] == []
+rooms = {room["name"]: room for room in doc["rooms"]}
+assert rooms["labelled"]["reason"] == "label-match" and rooms["labelled"]["rex_session_id"] == "session:l1"
+assert rooms["managed"]["session_id"] == "$11"
+' || fail "audit JSON has the wrong shape"
+
+audit_rc=0
+audit_out=$(REX_AUDIT_FAIL_ROOM=stale run_audit --fix) || audit_rc=$?
+[[ "$audit_rc" == 1 ]] || fail "audit --fix with a failed backfill should exit 1"
+assert_contains "$audit_out" 'FIX ok: lost'
+assert_contains "$audit_out" 'FIX failed: stale'
+assert_contains "$(<"$AUDIT_STATE/opt-13")" 'session:new-lost|lost'
+assert_not_contains "$(<"$AUDIT_STATE/log")" 'forbidden'
+assert_not_contains "$(<"$AUDIT_STATE/log")" 'rex new labelled'
+audit_rc=0
+audit_json=$(run_audit --fix --json) || audit_rc=$?
+[[ "$audit_rc" == 0 ]] || fail "audit --fix should exit 0 once every backfill works"
+printf '%s' "$audit_json" | /usr/bin/python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["fix"] is True and doc["missing"] == ["stale"] and doc["fixed"] == ["stale"] and doc["failed"] == [], doc
+' || fail "audit --fix JSON has the wrong shape"
+run_audit >/dev/null || fail "audit after a full fix should exit 0"
+assert_not_contains "$(<"$AUDIT_STATE/log")" 'forbidden'
+
+no_rex_audit=$(HOME="$MOCK/rex-empty-home" PATH="$AUDIT_BIN:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX_BIN="$MOCK/rex-missing" \
+  AUDIT_STATE="$AUDIT_STATE" "$SCRIPT" --rex-audit) || fail "audit without Rex should exit 0"
+assert_contains "$no_rex_audit" 'Rex is not installed on this host. Nothing to audit.'
+no_rex_json=$(HOME="$MOCK/rex-empty-home" PATH="$AUDIT_BIN:$MOCK:/usr/bin:/bin" TMUX_ROOM_REX_BIN="$MOCK/rex-missing" \
+  AUDIT_STATE="$AUDIT_STATE" "$SCRIPT" --rex-audit --json --fix) || fail "json audit without Rex should exit 0"
+printf '%s' "$no_rex_json" | /usr/bin/python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["rex_available"] is False and doc["rooms"] == [] and "not installed" in doc["message"], doc
+' || fail "audit JSON without Rex has the wrong shape"
+run_audit --bogus >/dev/null 2>&1 && fail "unknown audit option was accepted"
 
 for invalid_owner_args in missing invalid long empty_id; do
   : > "$TMUX_LOG"
