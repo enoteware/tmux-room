@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
+# The timestamp fixtures below are UTC. Pin the zone so the suite passes on a
+# host whose local zone is not UTC (issue #20).
 export TZ=UTC
 unset TMUX_PANE TMUX_ROOM_REX_BIN
 
@@ -7,6 +9,16 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRIPT="$ROOT/bin/tmux-room"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# Guard the issue #20 pin: render the fixture epoch the same way the room table
+# does, and fail with the actual cause when the local zone leaks in.
+assert_utc_test_zone() {
+  local rendered
+  rendered=$(/usr/bin/python3 -c 'import datetime; print(datetime.datetime.fromtimestamp(1700003600).strftime("%Y-%m-%d %H:%M"))')
+  [[ "$rendered" == "2023-11-14 23:13" ]] || \
+    fail "tests must run in UTC, got $rendered (TZ=${TZ:-unset}); see issue #20"
+}
+assert_utc_test_zone
 assert_contains() {
   case "$1" in *"$2"*) ;; *) fail "expected output to contain: $2\nactual:\n$1";; esac
 }
@@ -549,6 +561,11 @@ assert_contains "$output" "2023-11-14 23:13"
 assert_not_contains "$output" "AGENTS:"
 assert_not_contains "$output" "REPO:"
 assert_not_contains "$output" "SUMMED RSS SNAPSHOT:"
+
+# The table renders LAST ACTIVE in the caller's zone, which is exactly why the
+# suite pins UTC. A fixed offset keeps this check independent of the host tzdata.
+local_zone_output=$(PATH="$MOCK:/usr/bin:/bin" TZ=XXX8 TMUX_ROOM_DEVICE=devbox "$SCRIPT" --list)
+assert_contains "$local_zone_output" "2023-11-14 15:13"
 
 narrow_output=$(PATH="$MOCK:/usr/bin:/bin" TMUX_ROOM_COLUMNS=50 TMUX_ROOM_DEVICE=devbox "$SCRIPT" --list)
 assert_contains "$narrow_output" "#  SERVER  ROOM  ATTENTION"
