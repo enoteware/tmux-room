@@ -332,13 +332,18 @@ open_rex_mirror() {
     return 0
   fi
   existing=$(rex_session_ids "$room") || return 1
+  load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
   if [[ -n "$existing" ]]; then
+    if [[ "$existing" != *$'\n'* && "$loaded_option_value" == "$existing|"* &&
+      "$loaded_option_value" != "$existing|$room" ]]; then
+      revalidate_session "$session_id" "$room" || return 1
+      tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$existing|$room" 2>/dev/null || return 1
+    fi
     if [[ "$explicit" == 1 ]]; then
       echo "A Rex session already uses this label: $room"
     fi
     return 0
   fi
-  load_exact_tmux_option "$session_id" "$TMUX_ROOM_OPTION_REX_ID"
   mirror_id=$(managed_rex_id "$room" "$loaded_option_value") || return 1
   if [[ -n "$mirror_id" ]]; then
     rename_rex_mirror "$mirror_id" "$room" "$session_id" || return 1
@@ -391,6 +396,14 @@ sync_rex_mirror() {
     return 0
   fi
   mirror_id=$(managed_rex_id "$room" "$record") || return 1
+  if [[ -z "$mirror_id" && "$record" == *'|'* && "${record#*|}" != "$room" ]]; then
+    mirror_id=$(managed_rex_id "$room" "${record%%|*}") || return 1
+    if [[ -n "$mirror_id" ]]; then
+      # Keep the recovered label if the next Rex rename fails.
+      revalidate_session "$session_id" "$new_name" || return 1
+      tmux set-option -t "$session_id" "$TMUX_ROOM_OPTION_REX_ID" "$mirror_id|$room" 2>/dev/null || true
+    fi
+  fi
   [[ -n "$mirror_id" ]] || return 0
   existing=$(rex_session_ids "$new_name") || return 1
   [[ -z "$existing" ]] || return 1
