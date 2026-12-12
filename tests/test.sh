@@ -314,15 +314,15 @@ case "$1" in
     esac
     ;;
   set-option)
-    if [[ "$4" == '@tmux_room_rex_id' ]]; then
-      printf '%s\n' "$5" > "${TMUX_MOCK_STATE_DIR:?}/rex-id"
-    fi
     if [[ -n "${TMUX_SET_FAIL_ONCE_OPTION:-}" && "$*" == *"$TMUX_SET_FAIL_ONCE_OPTION"* && -n "${TMUX_SET_FAIL_COUNTER:-}" && ! -f "$TMUX_SET_FAIL_COUNTER" ]]; then
       : > "$TMUX_SET_FAIL_COUNTER"
       exit 1
     fi
     if [[ -n "${TMUX_SET_FAIL_OPTION:-}" && "$*" == *"$TMUX_SET_FAIL_OPTION"* ]]; then
       exit 1
+    fi
+    if [[ "$4" == '@tmux_room_rex_id' ]]; then
+      printf '%s\n' "$5" > "${TMUX_MOCK_STATE_DIR:?}/rex-id"
     fi
     exit 0
     ;;
@@ -987,6 +987,29 @@ printf 'delta\nKILL\n' | TMUX_ATOMIC_BLOCK=1 run_rex_test --kill delta >/dev/nul
 assert_not_contains "$(<"$TMUX_LOG")" 'rex kill'
 printf 'delta\nKILL\n' | run_rex_test --kill delta >/dev/null
 assert_before "$(<"$TMUX_LOG")" "atomic-kill $MOCK_ID_3" 'rex kill session:mock'
+
+rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-id"
+: > "$TMUX_LOG"
+run_rex_test --new gamma >/dev/null
+record_write_failure=$(TMUX_SET_FAIL_OPTION='@tmux_room_rex_id' run_rex_test --rename gamma delta 2>&1)
+assert_contains "$record_write_failure" 'Warning: could not rename the Rex mirror'
+[[ $(<"$TMUX_STATE/rex-label") == delta ]] || fail "Rex rename did not succeed before the metadata write failed"
+[[ $(<"$TMUX_STATE/rex-id") == 'session:mock|gamma' ]] || fail "failed write did not preserve the old Rex record"
+
+# A second rename can find the mirror by the old room name and stored ID.
+TMUX_SET_FAIL_OPTION='@tmux_room_rex_id' run_rex_test --rename delta epsilon >/dev/null 2>&1
+[[ $(<"$TMUX_STATE/rex-label") == epsilon ]] || fail "stale Rex record prevented a later rename"
+[[ $(<"$TMUX_STATE/rex-id") == 'session:mock|gamma' ]] || fail "second failed write changed the Rex record"
+
+# An exact label by itself is insufficient. Backfill must also match the ID.
+printf '%s\n' 'session:other|gamma' > "$TMUX_STATE/rex-id"
+assert_contains "$(run_rex_test --rex epsilon)" 'already uses this label'
+[[ $(<"$TMUX_STATE/rex-id") == 'session:other|gamma' ]] || fail "backfill adopted a different Rex ID"
+printf '%s\n' 'session:mock|gamma' > "$TMUX_STATE/rex-id"
+run_rex_test --rex epsilon >/dev/null
+[[ $(<"$TMUX_STATE/rex-id") == 'session:mock|epsilon' ]] || fail "backfill did not repair the stale Rex record"
+[[ $(grep -c '^rex new ' "$TMUX_LOG") == 1 ]] || fail "recovery duplicated the Rex mirror"
+printf 'epsilon\nKILL\n' | run_rex_test --kill epsilon >/dev/null
 
 rm -f "$TMUX_STATE/new-room" "$TMUX_STATE/rex-id"
 run_rex_test --new gamma >/dev/null
