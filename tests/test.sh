@@ -1152,11 +1152,11 @@ audit_rc=0
 audit_out=$(run_audit) || audit_rc=$?
 [[ "$audit_rc" == 1 ]] || fail "audit with missing mirrors should exit 1, got $audit_rc"
 assert_contains "$audit_out" 'Rex audit on devbox: 7 rooms, 2 mirrored, 2 missing, 3 skipped'
-printf '%s\n' "$audit_out" | grep -Eq '^managed +mirrored +managed$' || fail "managed mirror not detected"
-printf '%s\n' "$audit_out" | grep -Eq '^labelled +mirrored +label-match$' || fail "label match not detected"
-printf '%s\n' "$audit_out" | grep -Eq '^lost +missing +no-mirror$' || fail "missing room not listed"
-printf '%s\n' "$audit_out" | grep -Eq '^stale +missing +stale-mirror-id$' || fail "stale mirror not listed"
-printf '%s\n' "$audit_out" | grep -Eq '^cpu-log +skipped +skip-list$' || fail "default skip list not applied"
+grep -Eq '^managed +mirrored +managed$' <<< "$audit_out" || fail "managed mirror not detected"
+grep -Eq '^labelled +mirrored +label-match$' <<< "$audit_out" || fail "label match not detected"
+grep -Eq '^lost +missing +no-mirror$' <<< "$audit_out" || fail "missing room not listed"
+grep -Eq '^stale +missing +stale-mirror-id$' <<< "$audit_out" || fail "stale mirror not listed"
+grep -Eq '^cpu-log +skipped +skip-list$' <<< "$audit_out" || fail "default skip list not applied"
 assert_not_contains "$audit_out" 'native-only'
 assert_not_contains "$(<"$AUDIT_STATE/log")" 'rex new'
 assert_not_contains "$(<"$AUDIT_STATE/log")" 'set-option'
@@ -1164,7 +1164,7 @@ assert_not_contains "$(<"$AUDIT_STATE/log")" 'set-option'
 audit_rc=0
 audit_out=$(TMUX_ROOM_REX_SKIP='lost, stale' run_audit) || audit_rc=$?
 [[ "$audit_rc" == 1 ]] || fail "env skip list should leave the default rooms missing"
-printf '%s\n' "$audit_out" | grep -Eq '^cpu-log +missing +no-mirror$' || fail "env skip list did not replace the default"
+grep -Eq '^cpu-log +missing +no-mirror$' <<< "$audit_out" || fail "env skip list did not replace the default"
 audit_rc=0
 printf '%s\n' '# rooms Rex should ignore' '  cpu-log  ' 'mon # monitor' 'virtual-desktop' > "$TMUX_ROOM_CONFIG_DIR/rex-skip"
 audit_out=$(TMUX_ROOM_REX_SKIP='lost stale' run_audit) || audit_rc=$?
